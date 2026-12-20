@@ -1276,7 +1276,9 @@ const ui = {
 const generator = new ChillGenerator(loadConfig(), CHILL_RECIPES);
 let grooveOn = false;
 let autoOn = false;
-let busy = false;
+let playbackGeneration = 0;
+let playbackRequested = false;
+let starting = false;
 let started = false;
 let transportStep = 0;
 let autoStep = 0;
@@ -1304,7 +1306,21 @@ function enterQuietMode(reason) {
   updateUi();
 }
 
+const pendingBass = new Set();
+let sessionBassActive = false;
+function stopSessionBass() {
+  const clock = Tone.getContext();
+  for (const timer of pendingBass) clock.clearTimeout(timer);
+  pendingBass.clear();
+  if (sessionBassActive) {
+    sessionBassBus.gain.rampTo(0, 0.04, Tone.immediate());
+    sessionBass.triggerRelease(Tone.now());
+    sessionBassActive = false;
+  }
+}
+
 function releaseToneVoices(reason = "release") {
+  stopSessionBass();
   const now = Tone.now();
   [
     pianoBody,
@@ -1313,7 +1329,6 @@ function releaseToneVoices(reason = "release") {
     lead,
     pad,
     bass,
-    sessionBass,
     kick,
     hat,
     air,
@@ -1327,39 +1342,30 @@ function releaseToneVoices(reason = "release") {
   });
 }
 
-function quietForPageLifecycle(reason) {
-  runtimeHealth.resumeOnVisible = runtimeHealth.resumeOnVisible || Tone.Transport.state === "started";
+function stopTransport(reason, interrupted = false) {
+  ++playbackGeneration;
+  starting = false;
+  runtimeHealth.resumeOnVisible = interrupted && (runtimeHealth.resumeOnVisible || playbackRequested);
+  playbackRequested = false;
   window.clearTimeout(autoTimer);
   autoTimer = null;
-  try { Tone.Transport.stop(); } catch (error) { console.warn("chill transport stop failed", error); }
+  try { Tone.Transport.stop(Tone.immediate()); } catch (error) { console.warn("chill transport stop failed", error); }
   releaseToneVoices(reason);
-  runtimeHealth.quiet = true;
-  runtimeHealth.recoverAt = performance.now() + 3200;
-  master.gain.rampTo(0.04, 0.25);
+  runtimeHealth.lastTickAt = 0;
+  master.gain.rampTo(0, interrupted ? 0.08 : 0.16, Tone.immediate());
   updateUi();
+}
+
+function quietForPageLifecycle(reason) {
+  stopTransport(reason, true);
 }
 
 // The lifecycle stop kills the transport, and the transport drives the loop
 // that runs maybeRecoverFromQuiet — so without an external resume hook,
 // returning to the tab stays silent until a manual START.
-function resumeFromPageLifecycle() {
-  if (!runtimeHealth.resumeOnVisible || document.visibilityState !== "visible") return;
-  runtimeHealth.resumeOnVisible = false;
-  Promise.resolve()
-    .then(() => Tone.start())
-    .then(() => {
-      Tone.Transport.start("+0.1");
-      runtimeHealth.quiet = false;
-      runtimeHealth.lateTicks = 0;
-      runtimeHealth.lastTickAt = 0;
-      master.gain.rampTo(0.88, 0.8);
-      if (autoOn) startAutoDrift();
-      updateUi();
-    })
-    .catch((error) => {
-      runtimeHealth.resumeOnVisible = true;
-      recordRuntimeError("lifecycle resume failed", error);
-    });
+async function resumeFromPageLifecycle() {
+  if (!runtimeHealth.resumeOnVisible || document.visibilityState !== "visible" || starting) return;
+  if (await startTransport(true) && playbackRequested) window.dispatchEvent(new Event("chill:resumed"));
 }
 
 function installPageLifecycleGuard() {
@@ -1659,7 +1665,7 @@ function previewFlow(options = {}) {
 }
 
 const sessionRuntime = {
-  bassOn: true,
+  bassOn: false,
   flowOn: false,
   bassPersona: "elasticQuiet",
   pressureTarget: "warm",
@@ -1821,11 +1827,28 @@ function scheduleSessionBassBar(options = {}) {
     bassOn: true,
   });
 
+  // Schedule each attack on the existing audio clock. A future note several
+  // beats away must remain cancellable if the listener turns the bass off.
+  const clock = Tone.getContext();
   preview.events.forEach((event) => {
     const eventTime = startTime + event.beat * beatSec + event.offset;
-    sessionBassFilter.frequency.setValueAtTime(Math.max(115, Math.min(470, event.filterHz)), eventTime);
-    if ("portamento" in sessionBass) sessionBass.portamento = event.glide ? 0.055 : event.role === "root" ? 0.022 : 0.016;
-    sessionBass.triggerAttackRelease(event.note, event.duration, eventTime, event.velocity);
+    const play = () => {
+      if (!sessionRuntime.bassOn || runtimeHealth.quiet) return;
+      const now = Tone.immediate();
+      if (now - eventTime > 0.12) return;
+      const when = Math.max(now, eventTime);
+      if (!sessionBassActive) sessionBassBus.gain.rampTo(0.8, 0.012, when);
+      sessionBassFilter.frequency.setValueAtTime(Math.max(115, Math.min(470, event.filterHz)), when);
+      if ("portamento" in sessionBass) sessionBass.portamento = event.glide ? 0.055 : event.role === "root" ? 0.022 : 0.016;
+      sessionBass.triggerAttackRelease(event.note, event.duration, when, event.velocity);
+      sessionBassActive = true;
+    };
+    const delay = eventTime - Tone.now();
+    if (delay <= 0) return play();
+    const timer = clock.setTimeout(() => {
+      if (pendingBass.delete(timer)) play();
+    }, delay);
+    pendingBass.add(timer);
   });
 
   return {
@@ -1862,6 +1885,7 @@ function getToneAudioContext() {
 }
 
 function setSessionState(options = {}) {
+  if (options.bassOn === false && sessionRuntime.bassOn) stopSessionBass();
   if (typeof options.bassOn === "boolean") sessionRuntime.bassOn = options.bassOn;
   if (typeof options.flowOn === "boolean") sessionRuntime.flowOn = options.flowOn;
   if (options.bassPersona === "elasticQuiet") sessionRuntime.bassPersona = options.bassPersona;
@@ -1873,7 +1897,15 @@ function setSessionState(options = {}) {
   const nextC = options.room ?? options.faderC ?? generator.config.faderC;
   generator.applyFaderState(nextA, nextB, nextC);
   const bpm = Number(options.bpm);
-  if (Number.isFinite(bpm)) Tone.Transport.bpm.rampTo(Math.max(54, Math.min(120, bpm)), 0.2);
+  if (Number.isFinite(bpm)) {
+    // Trio schedules the whole drum bar in seconds. Its tempo must also be
+    // the transport tempo during changes to AUTO, reference and controls.
+    sessionRuntime.bpm = Math.max(54, Math.min(120, bpm));
+    if (Tone.Transport.bpm.value !== sessionRuntime.bpm) {
+      Tone.Transport.bpm.cancelScheduledValues(Tone.immediate());
+      Tone.Transport.bpm.value = sessionRuntime.bpm;
+    }
+  }
   syncControlsFromConfig();
   updateUi();
   const flow = previewFlow({
@@ -1912,17 +1944,7 @@ function scheduleSessionTick(options = {}) {
 }
 
 function panicSession() {
-  Tone.Transport.stop();
-  releaseToneVoices("panic");
-  try {
-    sessionBass.triggerRelease(Tone.now());
-  } catch (error) {
-    console.warn("session bass release failed", error);
-  }
-  runtimeHealth.quiet = true;
-  runtimeHealth.recoverAt = performance.now() + 3200;
-  master.gain.rampTo(0.04, 0.35);
-  updateUi();
+  stopTransport("panic");
   return { quiet: runtimeHealth.quiet, status: runtimeHealth.lastScheduleResult };
 }
 
@@ -2010,13 +2032,13 @@ function updateUi() {
   ui.autoBtn.setAttribute("aria-pressed", String(autoOn));
   ui.acidBtn.classList.toggle("is-active", grooveOn);
   ui.autoBtn.classList.toggle("is-active", autoOn);
-  ui.startBtn.classList.toggle("is-active", Tone.Transport.state === "started");
+  ui.startBtn.classList.toggle("is-active", playbackRequested);
 }
 
 function applyRecipeTransport(recipe, ramp = 3) {
   Tone.Transport.swing = recipe.swing ?? 0.16;
   Tone.Transport.swingSubdivision = "8n";
-  Tone.Transport.bpm.rampTo(recipe.bpm ?? 84, Math.max(0.05, ramp));
+  if (!sessionRuntime.bpm) Tone.Transport.bpm.rampTo(recipe.bpm ?? 84, Math.max(0.05, ramp));
 }
 
 function applyFadersFromUi() {
@@ -2065,7 +2087,7 @@ function startAutoDrift() {
   syncControlsFromConfig();
 
   const bpm = (recipe.bpm ?? 84) + (generator.config.faderA - 0.5) * 5 - (generator.config.faderC - 0.5) * 2;
-  Tone.Transport.bpm.rampTo(Math.max(68, Math.min(92, bpm)), 6);
+  if (!sessionRuntime.bpm) Tone.Transport.bpm.rampTo(Math.max(68, Math.min(92, bpm)), 6);
   autoStep += 1;
   updateUi();
   autoTimer = window.setTimeout(startAutoDrift, 7000);
@@ -2087,15 +2109,14 @@ function installGlobalUnlock() {
   document.documentElement.addEventListener("click", handler, { once: true });
 }
 
-ui.startBtn.onclick = async () => {
-  if (busy) return;
-  busy = true;
-  window.setTimeout(() => {
-    busy = false;
-  }, 250);
-
+async function startTransport(resuming = false) {
+  if (playbackRequested || (starting && !runtimeHealth.resumeOnVisible)) return false;
+  const generation = ++playbackGeneration;
+  if (!resuming) runtimeHealth.resumeOnVisible = false;
+  starting = true;
   try {
     await Tone.start();
+    if (generation !== playbackGeneration || document.visibilityState === "hidden") return false;
 
     if (!started) {
       transportStep = 0;
@@ -2104,21 +2125,35 @@ ui.startBtn.onclick = async () => {
       started = true;
     }
 
+    runtimeHealth.resumeOnVisible = false;
+    runtimeHealth.quiet = false;
+    runtimeHealth.lateTicks = 0;
+    runtimeHealth.lastTickAt = 0;
+    master.gain.rampTo(0.86, resuming ? 0.5 : 0.08, Tone.immediate());
+    if (autoOn && autoTimer === null) startAutoDrift();
     Tone.Transport.start("+0.05");
+    playbackRequested = true;
     updateUi();
+    return true;
   } catch (error) {
+    if (generation !== playbackGeneration) return false;
+    if (resuming) {
+      runtimeHealth.resumeOnVisible = true;
+      recordRuntimeError("lifecycle resume failed", error);
+      return false;
+    }
     recordRuntimeError("audio start failed", error);
     enterQuietMode("audio start failed");
     window.alert(
       "iPhone がオーディオをブロックしました。\n画面を一度タップしてから、もう一度 START を押してください。"
     );
+    return false;
+  } finally {
+    if (generation === playbackGeneration) starting = false;
   }
-};
-
-ui.stopBtn.onclick = () => {
-  Tone.Transport.stop();
-  updateUi();
-};
+}
+ui.startBtn.onclick = () => startTransport();
+ui.stopBtn.onclick = () => stopTransport("stop");
 
 ui.acidBtn.onclick = () => {
   grooveOn = !grooveOn;

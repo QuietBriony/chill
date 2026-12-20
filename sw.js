@@ -3,22 +3,23 @@
    - Precaches the quiet piano radio and trio app shell.
    - Keeps cache cleanup scoped to chill cache names only.
    - Network-first for HTML so deploys propagate quickly.
-   - Cache-first runtime fill for Tone.js once the user loads online.
+   - Warm the pinned piano runtime, leave optional drums out of startup.
 ========================================================= */
 
 const CACHE_PREFIX = "chill-pwa";
-const VERSION = `${CACHE_PREFIX}-v9`;
+const VERSION = `${CACHE_PREFIX}-v10`;
 const STATIC_CACHE = `${VERSION}-static`;
 const RUNTIME_CACHE = `${VERSION}-runtime`;
 const SCOPE_URL = new URL(self.registration.scope);
+const TONE_URL = "https://unpkg.com/tone@14.7.77/build/Tone.js";
 
 const PRECACHE_URLS = [
   "./",
   "index.html",
   "session.html",
-  "style.css?v=pwa-8",
-  "engine.js?v=pwa-8",
-  "session.js?v=pwa-8",
+  "style.css?v=pwa-10",
+  "engine.js?v=pwa-10",
+  "session.js?v=pwa-10",
   "manifest.webmanifest",
   "exports/chill-piano-recipe.json",
   "docs/listening-score-review.md",
@@ -29,21 +30,38 @@ const PRECACHE_URLS = [
   "icons/apple-touch-icon.png"
 ];
 
+async function installShell() {
+  const cache = await caches.open(STATIC_CACHE);
+  await Promise.all(PRECACHE_URLS.map(async (url) => {
+    try {
+      await cache.add(new Request(new URL(url, SCOPE_URL), { cache: "reload" }));
+    } catch (error) {
+      if (/\.(html|js|css)(\?|$)/.test(url)) throw error;
+      console.warn("[Chill SW] precache miss:", url, error);
+    }
+  }));
+  // The first page loads Tone before a service worker controls it. Warm a
+  // readable response, reusing the pinned dependency across upgrades.
+  const runtime = await caches.open(RUNTIME_CACHE);
+  const request = new Request(TONE_URL, { mode: "cors", credentials: "omit", cache: "force-cache" });
+  const previous = (await caches.keys()).filter(name => name.startsWith(CACHE_PREFIX + "-") && name.endsWith("-runtime"));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    for (const name of previous) {
+      const cached = await (await caches.open(name)).match(request);
+      if (cached?.ok) {
+        await runtime.put(request, cached);
+        return;
+      }
+    }
+    await runtime.add(new Request(request, {signal: controller.signal}));
+  } catch { /* Try the pinned script again when requested online. */ }
+  finally { clearTimeout(timer); }
+}
+
 self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches
-      .open(STATIC_CACHE)
-      .then((cache) =>
-        Promise.all(
-          PRECACHE_URLS.map((url) =>
-            cache.add(url).catch((error) => {
-              console.warn("[Chill SW] precache miss:", url, error);
-            })
-          )
-        )
-      )
-      .then(() => self.skipWaiting())
-  );
+  event.waitUntil(installShell().then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (event) => {
@@ -76,15 +94,11 @@ function isHtmlRequest(request) {
     (request.method === "GET" && request.headers.get("accept")?.includes("text/html"));
 }
 
-function isToneCdn(url) {
-  return url.hostname === "unpkg.com" && url.pathname.includes("/tone");
-}
-
-function matchCachedRequest(request, options = {}) {
-  return caches.match(request).then((cached) => {
-    if (cached || !options.ignoreSearch) return cached;
-    return caches.match(request, { ignoreSearch: true });
-  });
+async function matchCachedRequest(request, options = {}) {
+  const cache = await caches.open(STATIC_CACHE);
+  const cached = await cache.match(request);
+  if (cached || !options.ignoreSearch) return cached;
+  return cache.match(request, { ignoreSearch: true });
 }
 
 function fallbackHtml(url) {
@@ -99,15 +113,14 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(request.url);
 
-  if (isToneCdn(url)) {
+  if (url.href === TONE_URL) {
     event.respondWith(
-      caches.match(request).then((cached) => {
-        if (cached) return cached;
-        return fetch(request).then((response) => {
-          const copy = response.clone();
-          caches.open(RUNTIME_CACHE).then((cache) => cache.put(request, copy));
-          return response;
-        });
+      caches.open(RUNTIME_CACHE).then(async cache => {
+        const cached = await cache.match(request);
+        if (cached?.ok) return cached;
+        const response = await fetch(request);
+        if (response.ok) event.waitUntil(cache.put(request, response.clone()).catch(() => {}));
+        return response;
       })
     );
     return;
@@ -125,13 +138,13 @@ self.addEventListener("fetch", (event) => {
           }
           return response;
         })
-        .catch(() => matchCachedRequest(request, { ignoreSearch: true }).then((cached) => cached || caches.match(fallbackHtml(url))))
+        .catch(async () => (await matchCachedRequest(request, { ignoreSearch: true })) || matchCachedRequest(fallbackHtml(url)))
     );
     return;
   }
 
   event.respondWith(
-    matchCachedRequest(request, { ignoreSearch: true }).then((cached) => {
+    matchCachedRequest(request, { ignoreSearch: !url.searchParams.has("v") }).then((cached) => {
       if (cached) return cached;
       return fetch(request).then((response) => {
         if (response.ok) {

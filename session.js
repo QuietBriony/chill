@@ -1,5 +1,5 @@
 const SESSION_BPM = 72;
-const DRUM_ADAPTER_VERSION = "20260503-base-path";
+const DRUM_ADAPTER_VERSION = "pwa-9";
 const DRUM_PROFILE = "nerdy_jazzy_hiphop";
 const DRUM_FRAME = "jazzy_ghost_glue";
 const DRUM_KIT = "hard_bop_room";
@@ -49,10 +49,13 @@ let drumLoop = null;
 let drumBar = 0;
 let drumsOn = false;
 let drumSuggested = false;
-let bassOn = true;
+let bassOn = false;
 let sessionAuto = false;
-let drumLoadStarted = false;
 let drumLoadPromise = null;
+let drumGeneration = 0;
+let drumReady = false;
+let sessionPlaying = false;
+let sessionGeneration = 0;
 let lastBassEventCount = 0;
 let lastFlowSnapshot = null;
 let lastMixMeter = null;
@@ -185,7 +188,7 @@ function translateMusicSessionPacket(packet) {
     touch,
     phrase,
     room,
-    bassOn: intent.bass_on !== false,
+    bassOn: intent.bass_on === true,
     flowOn: intent.flow_on !== false,
     drumsOn: Boolean(intent.drums_suggested ?? (drumSupport > 0.34 && voidness < 0.58)),
     pressureTarget,
@@ -214,8 +217,11 @@ function applyMusicSessionPacket(packet, source = "sync") {
   bassOn = translation.bassOn;
   sessionAuto = translation.flowOn;
   drumSuggested = translation.drumsOn;
-  drumsOn = drumsOn && drumSuggested;
-    sessionPressureTarget = translation.pressureTarget;
+  if (drumsOn && !drumSuggested) {
+    drumsOn = false;
+    stopDrums();
+  }
+  sessionPressureTarget = translation.pressureTarget;
   lastBassEventCount = 0;
   drumBar = 0;
   syncSessionState();
@@ -326,7 +332,7 @@ function updateSessionUi() {
   setText(refs.sessionBar, `bar ${drumBar}`);
   refreshFlowStatus();
   if (!bassOn) setText(refs.bassStatus, "bass off");
-  if (!drumAdapter && drumLoadStarted) setText(refs.drumStatus, drumLoadPromise ? "drums loading" : "drums unavailable");
+  if (drumsOn && !drumAdapter && drumLoadPromise) setText(refs.drumStatus, "drums loading");
 }
 
 function sessionShape(barIndex = drumBar) {
@@ -367,7 +373,7 @@ function trioSnapshot() {
   let bassPreview = null;
   let drumSnapshot = {
     loaded: false,
-    status: drumLoadStarted ? "loading" : "idle",
+    status: drumLoadPromise ? "loading" : "idle",
   };
 
   try {
@@ -423,35 +429,56 @@ function trioSnapshot() {
 async function ensureDrums() {
   if (drumAdapter) return drumAdapter;
   if (drumLoadPromise) return drumLoadPromise;
-  drumLoadStarted = true;
-  setText(refs.drumStatus, "drums loading");
-
   drumLoadPromise = (async () => {
     const module = await import(`${sessionBasePath()}src/session-adapter.js?v=${DRUM_ADAPTER_VERSION}`);
     const audioContext = window.chillAdapter?.session?.getAudioContext?.() ?? null;
-    drumAdapter = module.createDrumFloorSessionAdapter({
+    if (!audioContext) throw new Error("The piano audio clock is unavailable");
+    const adapter = module.createDrumFloorSessionAdapter({
       basePath: sessionBasePath(),
       audioContext,
       gain: DRUM_GLUE_GAIN,
       softGlue: 1,
     });
-    drumAdapter.setSession(sessionShape(0));
-    await drumAdapter.load();
-    setText(refs.drumStatus, drumSuggested ? "DRUMS任意: ready" : "DRUMSなしでOK");
-    return drumAdapter;
+    await adapter.load();
+    adapter.setSession(sessionShape());
+    drumAdapter = adapter;
+    return adapter;
   })();
 
   try {
     return await drumLoadPromise;
-  } catch (error) {
-    console.warn("[chill session] drum-floor unavailable", error);
-    setText(refs.drumStatus, "drums unavailable");
-    drumsOn = false;
-    drumLoadStarted = false;
+  } finally {
     drumLoadPromise = null;
-    updateSessionUi();
-    return null;
   }
+}
+
+function stopDrums(panic = false) {
+  ++drumGeneration;
+  drumReady = false;
+  if (panic) drumAdapter?.panic();
+  else drumAdapter?.stop();
+}
+
+async function prepareDrums() {
+  const generation = ++drumGeneration;
+  setText(refs.drumStatus, "drums loading");
+  try {
+    const adapter = await ensureDrums();
+    if (generation !== drumGeneration || !drumsOn) return;
+    if (sessionPlaying) {
+      await adapter.start();
+      if (generation !== drumGeneration || !drumsOn || !sessionPlaying) return;
+      drumReady = true;
+    }
+    setText(refs.drumStatus, sessionPlaying ? "drums ready · next bar" : "drums ready · START");
+  } catch (error) {
+    if (generation !== drumGeneration) return;
+    stopDrums();
+    drumsOn = false;
+    console.warn("[chill session] drums unavailable, piano will continue", error);
+    setText(refs.drumStatus, "DRUMSで再試行");
+  }
+  updateSessionUi();
 }
 
 function syncSessionState() {
@@ -475,6 +502,7 @@ function syncSessionState() {
 function ensureDrumLoop() {
   if (drumLoop) return drumLoop;
   drumLoop = new Tone.Loop((time) => {
+    if (!sessionPlaying) return;
     const controls = currentControls();
     const flow = sessionFlow(drumBar);
     if (bassOn) {
@@ -498,7 +526,7 @@ function ensureDrumLoop() {
       lastBassEventCount = 0;
     }
 
-    if (!drumsOn || !drumAdapter) {
+    if (!drumsOn || !drumReady) {
       setText(refs.drumStatus, drumsOn ? "drums waiting" : "drums off");
       drumBar += 1;
       updateSessionUi();
@@ -507,6 +535,7 @@ function ensureDrumLoop() {
     drumAdapter.setSession(sessionShape(drumBar));
     const result = drumAdapter.scheduleBar({ barIndex: drumBar, startTime: time });
     if (!result.scheduled) {
+      stopDrums();
       drumsOn = false;
       setText(refs.drumStatus, `drums stopped: ${result.reason}`);
     } else {
@@ -518,56 +547,47 @@ function ensureDrumLoop() {
   return drumLoop;
 }
 
-refs.startBtn.onclick = async (event) => {
-  syncSessionState();
-  await originalStart?.call(refs.startBtn, event);
+function playSession() {
+  sessionPlaying = true;
   setText(refs.sessionStatus, "session playing");
-
   const loop = ensureDrumLoop();
   loop.stop(0);
   loop.start(0);
-
-  if (drumsOn) {
-    const adapter = await ensureDrums();
-    if (adapter) {
-      try {
-        await adapter.start();
-      } catch (error) {
-        console.warn("[chill session] drum start failed; piano will continue", error);
-        drumsOn = false;
-        setText(refs.drumStatus, "drums unavailable");
-      }
-    }
-  }
+  if (drumsOn) void prepareDrums();
   updateSessionUi();
+}
+window.addEventListener("chill:resumed", playSession);
+refs.startBtn.onclick = async (event) => {
+  if (sessionPlaying) return;
+  const generation = sessionGeneration;
+  syncSessionState();
+  const started = await originalStart?.call(refs.startBtn, event);
+  if (started && generation === sessionGeneration) playSession();
 };
 
-refs.stopBtn.onclick = (event) => {
-  originalStop?.call(refs.stopBtn, event);
+function pauseSession(panic = false) {
+  ++sessionGeneration;
+  sessionPlaying = false;
   if (drumLoop) drumLoop.stop(0);
-  if (drumAdapter) drumAdapter.stop();
+  stopDrums(panic);
+  lastBassEventCount = 0;
+}
+refs.stopBtn.onclick = (event) => {
+  pauseSession();
+  originalStop?.call(refs.stopBtn, event);
   setText(refs.sessionStatus, "session stopped");
+  setText(refs.bassStatus, bassOn ? "bass paused" : "bass off");
   setText(refs.drumStatus, drumsOn ? "soft pocket paused" : "drums off");
   updateSessionUi();
 };
 
-refs.drumsBtn.onclick = async () => {
+refs.drumsBtn.onclick = () => {
   drumsOn = !drumsOn;
   drumSuggested = drumSuggested || drumsOn;
-  if (drumsOn) {
-    const adapter = await ensureDrums();
-    if (adapter && Tone.Transport.state === "started") {
-      try {
-        await adapter.start();
-      } catch (error) {
-        console.warn("[chill session] drum start failed; piano will continue", error);
-        drumsOn = false;
-        setText(refs.drumStatus, "drums unavailable");
-      }
-    }
-  }
-  setText(refs.drumStatus, drumsOn ? "soft pocket armed" : "drums off");
   updateSessionUi();
+  if (drumsOn) return prepareDrums();
+  stopDrums();
+  setText(refs.drumStatus, "drums off");
 };
 
 refs.bassBtn.onclick = () => {
@@ -587,12 +607,11 @@ refs.autoBtn.onclick = (event) => {
 };
 
 refs.panicBtn.onclick = () => {
-  if (drumLoop) drumLoop.stop(0);
-  if (drumAdapter) drumAdapter.panic();
+  pauseSession(true);
   window.chillAdapter?.session?.panic?.();
   drumsOn = false;
   bassOn = false;
-  lastBassEventCount = 0;
+  syncSessionState();
   setText(refs.sessionStatus, "panic quiet");
   setText(refs.bassStatus, "bass quiet");
   setText(refs.drumStatus, "drums quiet");
@@ -600,12 +619,8 @@ refs.panicBtn.onclick = () => {
 };
 
 function quietSessionForPageLifecycle(reason) {
-  if (drumLoop) drumLoop.stop(0);
-  if (drumAdapter) drumAdapter.panic();
-  window.chillAdapter?.session?.panic?.();
-  drumsOn = false;
-  bassOn = false;
-  lastBassEventCount = 0;
+  // The shared engine owns visibility and only resumes an interrupted START.
+  pauseSession();
   setText(refs.sessionStatus, `quiet: ${reason}`);
   setText(refs.bassStatus, "bass quiet");
   setText(refs.drumStatus, "drums quiet");
@@ -669,6 +684,5 @@ window.chillTrioSession = Object.freeze({
 
 setupMusicStackSyncReceiver();
 syncSessionState();
-ensureDrums();
 updateSessionUi();
 readLatestMusicStackPacket();

@@ -224,4 +224,102 @@ assert.equal(switched.referenceId, [...exportedIds][0], "setReference should swi
 const rejected = adapter.setReference("definitely-not-a-recipe");
 assert.ok(exportedIds.has(rejected.referenceId), "setReference should keep a valid recipe when given an unknown id");
 
-console.log("Chill domain-logic check passed");
+// Use the actual engine and Trio button handlers with a controllable audio
+// clock. No real browser, remote assets, hardware or sound output.
+const buttons = new Map(), pending = new Map();
+const getButton = id => {
+  if (!buttons.has(id)) buttons.set(id,inertElement());
+  return buttons.get(id);
+};
+const doc = Object.assign(new EventTarget(), documentMock, {
+  addEventListener: EventTarget.prototype.addEventListener, visibilityState:"visible", getElementById:getButton
+});
+const host = Object.assign(new EventTarget(), {
+  document:doc, performance:windowMock.performance, localStorage:windowMock.localStorage,
+  alert(){}, setTimeout(){return 1;}, clearTimeout(){}, location:new URL("https://quietbriony.github.io/chill/session.html")
+});
+let transportStarts=0, unlock=async()=>{}, timerId=0, drumLoads=0, drumStarts=0, drumStops=0, hits=0, meter;
+const clock = {rawContext:{ createGain(){},createDynamicsCompressor(){} },
+  setTimeout(fn){pending.set(++timerId,fn);return timerId;},clearTimeout(id){pending.delete(id);} };
+const transport = {
+  bpm:{value:84, rampTo(next){this.value=next;}, cancelScheduledValues(){}},
+  state:"stopped", start(){transportStarts++;this.state="started";},stop(){this.state="stopped";}
+};
+const audio = new Proxy({}, {get(_,key){
+  if (key==="start") return () => unlock();
+  if (key==="getContext") return () => clock;
+  if (key==="now" || key==="immediate") return () => 1;
+  if (key==="Transport") return transport;
+  if (key==="Loop") return class {
+    constructor(fn,rate) { if(rate==="1m") meter=fn; }
+    start(){} stop(){}
+  };
+  return toneNode;
+}});
+host.Tone=audio;
+const drum = { async load(){}, setSession(){}, start(){drumStarts++;}, stop(){drumStops++;},
+  panic(){drumStops++;}, scheduleBar(){hits++;return {scheduled:true};}, snapshot(){return {loaded:true};} };
+let drumImport = async () => { throw new Error("offline"); };
+const ctx = vm.createContext({...sandbox,window:host,document:doc,Tone:audio,Event,
+  importDrum: (path) => {
+    drumLoads++;
+    assert.match(path,/^\/drum-floor\/src\/session-adapter\.js\?v=pwa-\d+$/);
+    return drumImport();
+  }});
+vm.runInContext(source,ctx);
+const session = readFileSync(join(root,"session.js"),"utf8").replace("await import(", "await importDrum(");
+vm.runInContext(`(() => {${session}})()`,ctx);
+const click = id => getButton(id+"Btn").onclick();
+const trio = host.chillTrioSession;
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const visibility = state => { doc.visibilityState=state; doc.dispatchEvent(new Event("visibilitychange")); };
+assert.equal(trio.snapshot().bassOn,false);
+assert.equal(trio.snapshot().drumAdapter.status,"idle");
+trio.applyMusicSessionPacket({routing:{chill:{trio_intent:{drums_suggested:true}}}});
+assert.equal(drumLoads,0,"Unused drums must not cost an import or pattern fetch");
+assert.equal(transportStarts,0,"Metadata must not play");
+let release;
+unlock=()=>new Promise(resolve=>{release=resolve;});
+const starting=click("start");
+click("stop"); release(); await starting;
+assert.equal(transportStarts,0,"STOP must cancel pending START");
+assert.equal(getButton("sessionStatus").textContent,"session stopped");
+unlock=async()=>{};
+await click("start"); await click("start");
+assert.equal(transportStarts,1);
+click("auto");
+assert.equal(transport.bpm.value,72,"Trio AUTO must leave the piano and drums at one tempo");
+click("bass");
+for (let barIndex=0;barIndex<16 && !pending.size;barIndex++) {
+  host.chillAdapter.session.scheduleBassBar({barIndex,startTime:4,bassOn:true});
+}
+assert.ok(pending.size>0);
+click("bass");
+assert.equal(pending.size,0,"BASS off cancels future notes");
+await click("acid");
+assert.equal(trio.snapshot().drumsOn,false);
+assert.equal(transport.state,"started","The piano must keep playing offline");
+drumImport = () => new Promise(resolve => { release=()=>resolve({createDrumFloorSessionAdapter:()=>drum}); });
+const loading=click("acid");
+assert.equal(trio.snapshot().drumAdapter.status,"loading");
+click("acid"); release(); await loading;
+assert.equal(drumStarts,0,"DRUMS off during import wins");
+await click("acid"); meter(4);
+assert.equal(drumStarts,1); assert.equal(hits,1);
+assert.equal(drumLoads,2,"Retry once, then reuse the loaded kit");
+click("acid"); meter(5);
+assert.equal(drumStops,1); assert.equal(hits,1);
+await click("acid");
+visibility("hidden"); visibility("visible"); await tick();
+assert.equal(transportStarts,2); assert.equal(drumStarts,3);
+unlock=()=>new Promise(resolve=>{release=resolve;});
+visibility("hidden"); visibility("visible"); click("stop"); release(); await tick();
+assert.equal(transport.state,"stopped"); assert.equal(transportStarts,2,"A stale resume must not overrule STOP");
+meter(8); assert.equal(hits,1);
+unlock=async()=>{};
+visibility("hidden"); visibility("visible"); await tick();
+assert.equal(transportStarts,2,"Returning after STOP stays silent");
+await click("start"); await tick(); meter(9); assert.equal(hits,2);
+click("panic"); meter(10); assert.equal(hits,2); assert.equal(transport.state,"stopped");
+assert.equal(trio.snapshot().drumsOn,false);
+console.log("Chill domain logic, Trio controls, lazy drums, STOP and interrupted playback passed");

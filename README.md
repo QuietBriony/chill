@@ -82,8 +82,9 @@ Live preview:
 PWA shell:
 - `index.html` and `session.html` are installable as a standalone app through `manifest.webmanifest`.
 - `sw.js` caches only the local app shell, recipe/review metadata, and icons under the `chill-pwa` cache prefix.
-- Tone.js remains the existing pinned CDN dependency and is cached at runtime after an online load.
-- Mobile page lifecycle is guarded: screen lock, backgrounding, pagehide, and freeze stop Tone Transport, release voices, and require a human START after return.
+- The first online install also tries to save the pinned Tone.js piano runtime. DRUMS loads its optional Drum Floor adapter and patterns on demand and requires a connection.
+- START plays piano. BASS and DRUMS can join independently. Trio holds 72 BPM during AUTO while Radio keeps its tempo changes.
+- Leaving the page releases the voices. Returning can resume a previously started performance. STOP and PANIC cancel pending starts, bar events and automatic resume.
 - Static PWA contract check: `node scripts/check-pwa-static.mjs`.
 
 Related Stack links:
